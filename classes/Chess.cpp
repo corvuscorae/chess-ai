@@ -1,22 +1,22 @@
 #include "Chess.h"
+#include "Evaluate.h"
+
 #include <limits>
 #include <cmath>
+#include <cctype>
+#include <algorithm>
 
 Chess::Chess()
 {
     _grid = new Grid(8, 8);
 
-    // bitboards
     for(int i = 0; i < 64; i++){
         _knightBitboards[i] = generateKnightMoveBitboard(i);
     }
-
-    // initMagicBitboards();
-
-    for(int i = 0; i < 128; i++){
+    for (int i = 0; i < 128; i++){
         _bitboardLookup[i] = 0;
     }
-
+    
     _bitboardLookup['P'] = W_PAWNS;
     _bitboardLookup['N'] = W_KNIGHTS;
     _bitboardLookup['B'] = W_BISHOPS;
@@ -74,11 +74,17 @@ void Chess::setUpBoard()
     FENtoBoard("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
 
     _currentPlayer = WHITE;
-    _moves = generateAllMoves();
+    _moves = generateLegalMoves();
+
+    if (gameHasAI()) {
+        setAIPlayer(AI_PLAYER);
+    }
+
     startGame();
 }
 
-void Chess::FENtoBoard(const std::string& fen) {
+void Chess::FENtoBoard(const std::string& fen)
+{
     int field = 0;
     int x = 0;
     int y = _gameOptions.rowY - 1;
@@ -150,32 +156,23 @@ bool Chess::actionForEmptyHolder(BitHolder &holder)
     return false;
 }
 
-bool Chess::canBitMoveFrom(Bit &bit, BitHolder &src)
-{
-    // need to implement friendly/unfriendly in bit so for now this hack
-    int currentPlayer = getCurrentPlayer()->playerNumber() * 128;
-    int pieceColor = bit.gameTag() & 128;
-    if (pieceColor != currentPlayer) return false;
+bool Chess::canBitMoveFrom(Bit& bit, BitHolder& src){
+    bool pieceIsWhite = (bit.gameTag() & 128) == 0;
+    bool currentIsWhite = (_currentPlayer == WHITE);
+    if (pieceIsWhite != currentIsWhite) return false;
 
-    ChessSquare *square = (ChessSquare *)&src;
-    int squareIndex = square->getSquareIndex();
-    for(auto move : _moves){
-        if(move.from == squareIndex){
-            return true;
-        }
-    }
+    ChessSquare* square = static_cast<ChessSquare*>(&src);
+    int idx = square->getSquareIndex();
+    for (auto& m : _moves)
+        if (m.from == idx) return true;
     return false;
 }
 
-bool Chess::canBitMoveFromTo(Bit &bit, BitHolder &src, BitHolder &dst)
-{
-    ChessSquare *srcSquare = (ChessSquare *)&src;
-    ChessSquare *dstSquare = (ChessSquare *)&dst;
-
-    int srcSquareIndex = srcSquare->getSquareIndex();
-    int dstSquareIndex = dstSquare->getSquareIndex();
-    for(auto move : _moves){
-        if(move.from == srcSquareIndex && move.to == dstSquareIndex){
+bool Chess::canBitMoveFromTo(Bit&, BitHolder& src, BitHolder& dst){
+    int srcSquareIndex = static_cast<ChessSquare*>(&src)->getSquareIndex();
+    int dstSquareIndex = static_cast<ChessSquare*>(&dst)->getSquareIndex();
+    for (auto& move : _moves){
+        if (move.from == srcSquareIndex && move.to == dstSquareIndex){ 
             return true;
         }
     }
@@ -202,13 +199,45 @@ Player* Chess::ownerAt(int x, int y) const
     return square->bit()->getOwner();
 }
 
-Player* Chess::checkForWinner()
-{
+// Chess.cpp
+// TODO: switch to paranoid king?
+bool Chess::isKingInCheck(int player) {
+    int savedPlayer = _currentPlayer;
+    _currentPlayer = (player == WHITE) ? BLACK : WHITE;
+
+    std::string state = stateString();
+    rebuildBitboards(state);
+
+    int kingBBIdx = (player == WHITE) ? W_KING : B_KING;
+    uint64_t kingBB = _bitboards[kingBBIdx].getData();
+    if (kingBB == 0) { _currentPlayer = savedPlayer; return false; }
+    int kingIndex = bitScanForward(kingBB);
+
+    std::vector<BitMove> opponentMoves = generatePseudoLegalMoves(state);
+    _currentPlayer = savedPlayer;   // switch back
+
+    // if any opponent move lands on the king's square, king is in check
+    for (auto& move : opponentMoves) {
+        if (move.to == kingIndex) return true;
+    }
+    return false;
+}
+
+Player* Chess::checkForWinner() {
+    // current player has no moves and is in check --> checkmate
+    if (_moves.empty() || isKingInCheck(_currentPlayer)) {
+        // OTHER player wins
+        int winnerIndex = (_currentPlayer == WHITE) ? BLACK : WHITE;
+        return getPlayerAt(winnerIndex);
+    }
     return nullptr;
 }
 
-bool Chess::checkForDraw()
-{
+bool Chess::checkForDraw() {
+    // no legal moves but king is NOT in check
+    if (_moves.empty() && !isKingInCheck(_currentPlayer)) {
+        return true;
+    }
     return false;
 }
 
@@ -232,224 +261,192 @@ void Chess::setStateString(const std::string &s)
 {
     _grid->forEachSquare([&](ChessSquare* square, int x, int y) {
         int index = y * 8 + x;
-        char playerNumber = s[index] - '0';
-        if (playerNumber) {
-            square->setBit(PieceForPlayer(playerNumber - 1, Pawn));
-        } else {
-            square->setBit(nullptr);
+        char c = s[index];
+
+        // destroy whatever is currently on the square first
+        //      (frees the old bit, prevent mem leaks)
+        square->destroyBit();
+
+        if (c == '0') return;
+
+        int player = isupper(c) ? WHITE : BLACK;
+        char lc = (char)tolower(c);
+
+        ChessPiece piece = NoPiece;
+        if      (lc == 'p') piece = Pawn;
+        else if (lc == 'n') piece = Knight;
+        else if (lc == 'b') piece = Bishop;
+        else if (lc == 'r') piece = Rook;
+        else if (lc == 'q') piece = Queen;
+        else if (lc == 'k') piece = King;
+
+        if (piece != NoPiece) {
+            Bit* b = PieceForPlayer(player, piece);
+            int tag = (player == BLACK) ? (piece + 128) : piece;
+            b->setGameTag(tag);
+            b->setPosition(square->getPosition());
+            b->setParent(square);
+            square->setBit(b);
         }
     });
 }
 
 // MOVE GENERATIONS //
 void Chess::bitMovedFromTo(Bit &bit, BitHolder &src, BitHolder &dst){
+    int from = static_cast<ChessSquare*>(&src)->getSquareIndex();
+    int to   = static_cast<ChessSquare*>(&dst)->getSquareIndex();
+
+    BitMove playedMove(from, to, NoPiece);
+    for (auto& m : _moves) {
+        if (m.from == from && m.to == to) { playedMove = m; break; }
+    }
+
     _currentPlayer = (_currentPlayer == WHITE) ? BLACK : WHITE;
-    _moves = generateAllMoves();
+    _moves = generateLegalMoves();
     clearBoardHighlights();
     endTurn();
 }
 
-std::vector<BitMove> Chess::generateAllMoves(){
+std::vector<BitMove> Chess::generatePseudoLegalMoves(const std::string& state){
     std::vector<BitMove> moves;
-    moves.reserve(32);
-    std::string state = stateString();
+    moves.reserve(40);
 
-    for(int i = 0; i < e_numBitboards; i++){
-        _bitboards[i] = 0;
-    }
+    rebuildBitboards(state);
 
-    for(int i = 0; i < 64; i++){
-        int bitIndex = _bitboardLookup[state[i]];
-        _bitboards[bitIndex] |= 1ULL << i;
-        if(state[i] != '0'){
-            _bitboards[OCCUPANCY] |= 1ULL << i;
-            _bitboards[isupper(state[i]) ? W_ALL : B_ALL] |= 1ULL << i;
-        }
-    }
+    // offsets into the bitboard array
+    int offset      = (_currentPlayer == WHITE) ? 0 : (B_PAWNS - W_PAWNS);
+    int enemyOffset = (_currentPlayer == WHITE) ? (B_PAWNS - W_PAWNS) : 0;
 
-    int bitIndex = _currentPlayer == WHITE ? W_PAWNS : B_PAWNS;
-    int oppBitIndex = _currentPlayer == BLACK ? W_PAWNS : B_PAWNS;
+    // get friendly and enemy bitboards
+    int friendlyAllIndex = (_currentPlayer == WHITE) ? W_ALL : B_ALL;
+    int enemyAllIndex    = (_currentPlayer == WHITE) ? B_ALL : W_ALL;
+    uint64_t friendlyBB = _bitboards[friendlyAllIndex].getData();
+    uint64_t enemyBB    = _bitboards[enemyAllIndex].getData();
 
-    int enemyBoardIndex = _currentPlayer == WHITE ? B_ALL : W_ALL;
+    uint64_t occupancy  = _bitboards[OCCUPANCY].getData();  // all occupied squares
+    uint64_t empty      = ~occupancy;                       // all empty squares
 
-    // pawns
-    generatePawnMoves(moves, _bitboards[W_PAWNS + bitIndex], ~_bitboards[OCCUPANCY].getData(), _bitboards[enemyBoardIndex], _currentPlayer);
+    // PAWNS
+    generatePawnMoves(moves, _bitboards[W_PAWNS + offset], empty, _bitboards[enemyAllIndex], _currentPlayer);
 
-    // knights
-    generateKnightMoves(moves, _bitboards[W_KNIGHTS + bitIndex], ~_bitboards[OCCUPANCY].getData());
+    // KNIGHTS
+    BitboardElement knights = _bitboards[W_KNIGHTS + offset];
+    knights.forEachBit([&](int from) {
+        BitboardElement canMoveTo = _knightBitboards[from].getData() & ~friendlyBB;
+        canMoveTo.forEachBit([&](int to) {
+            moves.emplace_back(from, to, Knight);
+        });
+    });
 
-    // kings
-    uint64_t kingBoard = _bitboards[W_KING + bitIndex].getData();
-    while(kingBoard){
+    // KINGS
+    uint64_t kingBoard = _bitboards[W_KING + offset].getData();
+    while (kingBoard) {
         int sq = bitScanForward(kingBoard);
-        generateKingMoves(state.c_str(), moves, sq / 8, sq & 7);
-        kingBoard &= (kingBoard - 1);
+        generateKingMoves(state.c_str(), moves, sq / 8, sq % 8);
+        kingBoard &= kingBoard - 1;
+    }
+    // BISHOPS
+    uint64_t bishopBoard = _bitboards[W_BISHOPS + offset].getData();
+    while (bishopBoard) {
+        int sq = bitScanForward(bishopBoard);
+        generateBishopMoves(state.c_str(), moves, sq / 8, sq % 8);
+        bishopBoard &= bishopBoard - 1;
     }
 
-    // bishops
-    uint64_t bishopBoard = _bitboards[W_BISHOPS + bitIndex].getData();
-    while(bishopBoard){
-        int sq = bitScanForward(bishopBoard);
-        generateBishopMoves(state.c_str(), moves, sq / 8, sq & 7);
-        bishopBoard &= (bishopBoard - 1);
-    } 
-
-    // rooks
-    uint64_t rookBoard = _bitboards[W_ROOKS + bitIndex].getData();
-    while(rookBoard){
+    // ROOKS
+    uint64_t rookBoard = _bitboards[W_ROOKS + offset].getData();
+    while (rookBoard) {
         int sq = bitScanForward(rookBoard);
-        generateRookMoves(state.c_str(), moves, sq / 8, sq & 7);
-        rookBoard &= (rookBoard - 1);
-    } 
+        generateRookMoves(state.c_str(), moves, sq / 8, sq % 8);
+        rookBoard &= rookBoard - 1;
+    }
 
-    // queens
-    uint64_t queenBoard = _bitboards[W_QUEENS + bitIndex].getData();
-    while(queenBoard){
+    // QUEENS
+    uint64_t queenBoard = _bitboards[W_QUEENS + offset].getData();
+    while (queenBoard) {
         int sq = bitScanForward(queenBoard);
-        generateQueenMoves(state.c_str(), moves, sq / 8, sq & 7);
-        queenBoard &= (queenBoard - 1);
-    } 
+        generateQueenMoves(state.c_str(), moves, sq / 8, sq % 8);
+        queenBoard &= queenBoard - 1;
+    }
 
     return moves;
 }
 
-void Chess::generateKnightMoves(std::vector<BitMove>& moves, BitboardElement knights, uint64_t occupancy){
-    knights.forEachBit([&](int from){
-        BitboardElement canMoveTo = _knightBitboards[from].getData() & occupancy;
-        canMoveTo.forEachBit([&](int to){
-            moves.emplace_back(from, to, Knight);
-        });
-    });
-}
-
-void Chess::generateKnightMoves(std::vector<BitMove>& moves, std::string &state){
-    // L-shape offsets
-    std::pair<int, int> offsets[] = {
-        {2, 1}, {2, -1}, {-2, 1}, {-2, -1},
-        {1, 2}, {1, -2}, {-1, 2}, {-1, -2}
-    };
-
-    char knightPiece = _currentPlayer == WHITE ? 'N' : 'n';
-    int index = 0;
-    for(char sq : state){
-        if(sq == knightPiece){
-            int rank = index / 8;
-            int file = index % 8;
-
-            constexpr uint64_t oneBit = 1;
-            for(auto [dr, df] : offsets){
-                int r = rank + dr;
-                int f = file + df;
-
-                if(r >= 0 && r < 8 && f >=0 && f < 8){
-                    moves.emplace_back(index, r * 8 + f, Knight);
-                }
-            }
+void Chess::rebuildBitboards(const std::string& state)
+{
+    for (int i = 0; i < e_numBitboards; i++) _bitboards[i] = 0;
+    for (int i = 0; i < 64; i++) {
+        char c = state[i];
+        int bbIdx = _bitboardLookup[(unsigned char)c];
+        _bitboards[bbIdx] |= 1ULL << i;
+        if (c != '0') {
+            _bitboards[OCCUPANCY] |= 1ULL << i;
+            _bitboards[isupper(c) ? W_ALL : B_ALL] |= 1ULL << i;
         }
-        index++;
     }
 }
 
-BitboardElement Chess::generateKnightMoveBitboard(int square){
-    // L-shape offsets
-    std::pair<int, int> offsets[] = {
-        {2, 1}, {2, -1}, {-2, 1}, {-2, -1},
-        {1, 2}, {1, -2}, {-1, 2}, {-1, -2}
+BitboardElement Chess::generateKnightMoveBitboard(int square)
+{
+    static const std::pair<int,int> offsets[] = {
+        {2,1},{2,-1},{-2,1},{-2,-1},{1,2},{1,-2},{-1,2},{-1,-2}
     };
-
+    
     BitboardElement bb = 0ULL;
-    int rank = square / 8;
-    int file = square % 8;
-
-    constexpr uint64_t oneBit = 1;
-    for(auto [dr, df] : offsets){
-        int r = rank + dr;
-        int f = file + df;
-
-        if(r >= 0 && r < 8 && f >=0 && f < 8){
-            bb |= oneBit << (r * 8 + f);
-        }
+    int rank = square / 8, file = square % 8;
+    for (auto [dr, df] : offsets) {
+        int r = rank + dr, f = file + df;
+        if (r >= 0 && r < 8 && f >= 0 && f < 8)
+            bb |= 1ULL << (r * 8 + f);
     }
-
     return bb;
 }
 
-
-void Chess::generateBishopMoves(const char* state, std::vector<BitMove>& moves, int row, int col){
-    static const std::vector<std::pair<int, int>> diagonals = {
+void Chess::generateBishopMoves(const char* state, std::vector<BitMove>& moves, int row, int col)
+{
+    static const std::pair<int,int> diagonals[] = {
         {1,1}, {1, -1}, {-1, 1}, {-1, -1}
     };
-
-    generateLinearMoves(state, moves, row, col, diagonals);
+    generateLinearMoves(state, moves, row, col, diagonals, 4, Bishop);
 }
 
-void Chess::generateRookMoves(const char* state, std::vector<BitMove>& moves, int row, int col){
-    static const std::vector<std::pair<int, int>> orthogonals = {
+void Chess::generateRookMoves(const char* state, std::vector<BitMove>& moves, int row, int col)
+{
+    static const std::pair<int,int> orthogonals[] = {
         {1,0}, {-1, 0}, {0, 1}, {0, -1}
     };
-
-    generateLinearMoves(state, moves, row, col, orthogonals);
+    generateLinearMoves(state, moves, row, col, orthogonals, 4, Rook);
 }
 
-void Chess::generateQueenMoves(const char* state, std::vector<BitMove>& moves, int row, int col){
-    static const std::vector<std::pair<int, int>> all_dirs = {
+void Chess::generateQueenMoves(const char* state, std::vector<BitMove>& moves, int row, int col)
+{
+    static const std::pair<int,int> all_dirs[] = {
         {1,0}, {-1, 0}, {0, 1}, {0, -1},
         {1,1}, {1, -1}, {-1, 1}, {-1, -1}
     };
-
-    generateLinearMoves(state, moves, row, col, all_dirs);
+    generateLinearMoves(state, moves, row, col, all_dirs, 8, Queen);
 }
 
-void Chess::generateLinearMoves(const char* state, std::vector<BitMove>& moves, int row, int col, const std::vector<std::pair<int, int>> directions){
-    for( auto &dir : directions){
-        int currRow = row + dir.first;
-        int currCol = col + dir.second;
-
-        while(currRow >= 0 && currRow < 8 && currCol >= 0 && currCol < 8){
-            if(pieceNotation(currCol, currRow) != '0'){
-                addMoveIfValid(state, moves, row, col, currRow, currCol);
-                break;
-            }
-
-            addMoveIfValid(state, moves, row, col, currRow, currCol);
-            currRow += dir.first;
-            currCol += dir.second;
-        }
-    }
-
+void Chess::generateKingMoves(const char* state, std::vector<BitMove>& moves, int row, int col)
+{
+    static const std::pair<int,int> dirs[] = {
+        {1,0}, {-1,0}, {0,1}, {0,-1},
+        {1,1}, {1,-1}, {-1,1}, {-1,-1}
+    };
+    for (auto& [dr, dc] : dirs)
+        addMoveIfValid(state, moves, row, col, row + dr, col + dc, King);
 }
 
-int Chess::stateColor(const char* state, int row, int col){
-    char piece = pieceNotation(col, row);
-    if(piece == '0') return -2;
-    return (piece < 'a') ? WHITE : BLACK;
-}
-
-void Chess::addMoveIfValid(const char* state, std::vector<BitMove>& moves, int fromRow, int fromCol, int toRow, int toCol){
-    if(toRow >= 0 && toRow < 8 && toCol >= 0 && toCol < 8){
-        int fromColor = stateColor(state, fromRow, fromCol);
-        int toColor = stateColor(state, toRow, toCol);
-        if(fromColor != toColor){
-            moves.emplace_back(fromRow*8+fromCol, toRow*8+toCol, Knight);
-        }
-    }
-}
-
-
-// TODO: replace ternaries with template (isWhite)
 void Chess::generatePawnMoves(std::vector<BitMove>& moves, BitboardElement pawns, const BitboardElement empty, const BitboardElement enemies, char color){
     if(pawns.getData() == 0){
         return;
     }
-
+    
     // constants for ranks and files
     constexpr uint64_t notAFile (0xFEFEFEFEFEFEFEFEULL);
     constexpr uint64_t notHFile (0x7F7F7F7F7F7F7F7FULL);
     constexpr uint64_t rank3    (0x0000000000FF0000ULL);
     constexpr uint64_t rank6    (0x0000FF0000000000ULL);
-
-    BitboardElement demoRight(notAFile);
-    BitboardElement demoLeft(notHFile);
 
     BitboardElement singleMoves = (color == WHITE) ? 
         (pawns.getData() << 8) & empty.getData() :
@@ -470,31 +467,233 @@ void Chess::generatePawnMoves(std::vector<BitMove>& moves, BitboardElement pawns
     int captureLeftShift    = (color == WHITE) ? 7 : -9;
     int captureRightShift   = (color == WHITE) ? 9 : -7;
 
-    addPawnBitboardMovesToList(moves, singleMoves, forwardSingleShift);
-    addPawnBitboardMovesToList(moves, doubleMoves, forwardDoubleShift);
-    addPawnBitboardMovesToList(moves, capturesLeft, captureLeftShift);
-    addPawnBitboardMovesToList(moves, capturesRight, captureRightShift);
-}
-
-void Chess::addPawnBitboardMovesToList(std::vector<BitMove>& moves, const BitboardElement bitboard, const int shift){
-    if(bitboard.getData() == 0) return;
-    bitboard.forEachBit([&](int to){
-        int from = to - shift;
-        moves.emplace_back(from, to, Pawn);
-    });
-}
-
-void Chess::generateKingMoves(const char *state, std::vector<BitMove> &moves, int row, int col){
-    std::vector<std::pair<int, int>> directions = {
-        {1,0}, {-1,0}, {0,1}, {0, -1}, {1,1}, {1,-1}, {-1,1}, {-1,-1}
+    auto addPawnMoves = [&](BitboardElement bitboard, int shift) {
+        if (!bitboard.getData()) return;
+        bitboard.forEachBit([&](int to){
+            int from = to - shift;
+            moves.emplace_back(from, to, Pawn);
+        });
     };
 
-    for(auto &dir : directions){
-        int newRow = row + dir.first;
-        int newCol = col + dir.second;
+    addPawnMoves(singleMoves,   forwardSingleShift);
+    addPawnMoves(doubleMoves,   forwardDoubleShift);
+    addPawnMoves(capturesLeft,  captureLeftShift);
+    addPawnMoves(capturesRight, captureRightShift);
+}
 
-        if(newRow >= 0 && newRow < 8 && newCol >= 0 && newCol < 8){
-            addMoveIfValid(state, moves, row, col, newRow, newCol);
+void Chess::generateLinearMoves(
+    const char* state, std::vector<BitMove>& moves,
+    int row, int col, const std::pair<int,int>* directions, 
+    int numDirs, ChessPiece pieceType
+){
+    for (int d = 0; d < numDirs; d++) {
+        int dr = directions[d].first, dc = directions[d].second;
+        int r = row + dr, c = col + dc;
+        while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+            char target = state[r * 8 + c];
+            addMoveIfValid(state, moves, row, col, r, c, pieceType);
+            if (target != '0') break;
+            r += dr; c += dc;
         }
     }
+}
+
+int Chess::negamax(const std::string& state, int depth, int alpha, int beta, int player)
+{
+    if (depth == 0) {
+        int raw = evaluateBoard(state.c_str());
+        return (player == WHITE) ? raw : -raw;
+    }
+
+    int savedPlayer = _currentPlayer;
+    _currentPlayer  = player;
+    rebuildBitboards(state);
+
+    std::vector<BitMove> pseudo = generatePseudoLegalMoves(state);
+
+    // filter to legal (don't leave own king in check)
+    std::vector<BitMove> moves;
+    moves.reserve(pseudo.size());
+    int kingBBIndex = (player == WHITE) ? W_KING : B_KING;
+    int oppPlayer = (player == WHITE) ? BLACK : WHITE;
+    for (auto& move : pseudo) {
+        std::string next = state;
+        applyMoveToState(next, move);   // simulate move on state string
+
+        // enemy moves
+        _currentPlayer = oppPlayer;
+        rebuildBitboards(next);
+        std::vector<BitMove> oppMoves = generatePseudoLegalMoves(next);
+
+
+        _currentPlayer = player;
+        rebuildBitboards(next);
+
+        uint64_t kbb = _bitboards[kingBBIndex].getData();
+        if (!kbb) continue;
+
+        // check if king is in check
+        int kIndex = bitScanForward(kbb);
+        bool inCheck = false;
+        for (auto& om : oppMoves){ 
+            if (om.to == kIndex) { 
+                inCheck = true; 
+                break;                          // illegal move
+            }
+        }
+        
+        if (!inCheck) moves.push_back(move);    // legal move
+    }
+
+    // RESTORE
+    _currentPlayer = savedPlayer;
+
+    if (moves.empty()) {
+        _currentPlayer = oppPlayer;
+        rebuildBitboards(state);
+        std::vector<BitMove> attack = generatePseudoLegalMoves(state);
+
+        _currentPlayer = savedPlayer;
+        rebuildBitboards(state);
+        
+        // check if king in check
+        uint64_t kingBB = _bitboards[kingBBIndex].getData();
+        int king = kingBB ? bitScanForward(kingBB) : -1;
+        bool inCheck = false;
+        for (auto& atkMove : attack) {
+            if (atkMove.to == king) { 
+                inCheck = true; 
+                break;                          // BAD
+            }
+        }
+        
+        return inCheck ? (-100000 + depth) : 0; // punish king in check
+    }
+
+    int best = -200000;
+    for (auto& move : moves) {
+        std::string next = state;
+        applyMoveToState(next, move);
+
+        int score = -negamax(next, depth - 1, -beta, -alpha, oppPlayer);
+
+        // AB pruning
+        if (score > best)  best  = score;
+        if (score > alpha) alpha = score;
+        if (alpha >= beta) break;
+    }
+    return best;
+}
+
+void Chess::updateAI()
+{
+    constexpr int AI_DEPTH = 4;
+    constexpr int NEG_INF  = -200000;
+    constexpr int POS_INF  =  200000;
+
+    // snapshot
+    std::string rootState = stateString();
+    int         rootPlayer = _currentPlayer;
+    int         oppPlayer  = (rootPlayer == WHITE) ? BLACK : WHITE;
+
+    std::vector<BitMove> moves = generateLegalMoves();
+    if (moves.empty()) return;
+
+    int     bestScore = NEG_INF;
+    BitMove bestMove  = moves[0];
+
+    for (auto& move : moves) {
+        std::string next = rootState;
+        applyMoveToState(next, move);
+
+        int score = -negamax(next, AI_DEPTH - 1, NEG_INF, POS_INF, oppPlayer);
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestMove  = move;
+        }
+    }
+
+    // RESTORE
+    _currentPlayer = rootPlayer;
+    setStateString(rootState);
+
+    // APPLY BEST MOVE
+    applyMoveToBoard(bestMove);
+
+    _currentPlayer = (_currentPlayer == WHITE) ? BLACK : WHITE;
+    _moves         = generateLegalMoves();
+    clearBoardHighlights();
+    endTurn();
+}
+
+std::vector<BitMove> Chess::generateLegalMoves()
+{
+    std::vector<BitMove> pseudo = generatePseudoLegalMoves(stateString());
+    std::vector<BitMove> legal;
+    legal.reserve(pseudo.size());
+    for (auto& move : pseudo) {
+        if (isMoveLegal(move)) legal.push_back(move);
+    }
+    return legal;
+}
+
+bool Chess::isMoveLegal(const BitMove& move)
+{
+    std::string state = stateString();
+    applyMoveToState(state, move);
+
+    int saved = _currentPlayer;
+    _currentPlayer = (saved == WHITE) ? BLACK : WHITE;
+    rebuildBitboards(state);
+    std::vector<BitMove> opMoves = generatePseudoLegalMoves(state);
+    _currentPlayer = saved;
+
+    int kingBBIdx = (saved == WHITE) ? W_KING : B_KING;
+    rebuildBitboards(state);
+    uint64_t kingBB = _bitboards[kingBBIdx].getData();
+    if (kingBB == 0) return false;
+    int kingIdx = bitScanForward(kingBB);
+
+    for (auto& m : opMoves)
+        if (m.to == kingIdx) return false;
+    return true;
+}
+
+// update state string
+void Chess::applyMoveToState(std::string& state, const BitMove& move) const
+{
+    int from = move.from, to = move.to;
+    char piece = state[from];
+
+    state[to]   = piece;
+    state[from] = '0';
+
+}
+
+// update game board
+void Chess::applyMoveToBoard(const BitMove& move)
+{
+    std::string state = stateString();
+    applyMoveToState(state, move);
+    setStateString(state);
+}
+
+int Chess::getColorFromState(const char* state, int row, int col)
+{
+    char piece = state[row * 8 + col];
+    if (piece == '0') return -1;
+    return isupper(piece) ? WHITE : BLACK;
+}
+
+void Chess::addMoveIfValid(
+    const char* state, std::vector<BitMove>& moves,
+    int fromRow, int fromCol, int toRow, int toCol,
+    ChessPiece pieceType
+){
+    if (toRow < 0 || toRow >= 8 || toCol < 0 || toCol >= 8) return;
+    int fromColor = getColorFromState(state, fromRow, fromCol);
+    int toColor   = getColorFromState(state, toRow,   toCol);
+    if (fromColor != toColor)
+        moves.emplace_back(fromRow * 8 + fromCol, toRow * 8 + toCol, pieceType);
 }
