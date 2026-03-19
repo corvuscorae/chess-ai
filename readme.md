@@ -1,3 +1,10 @@
+*IMPORTANT DISCLAIMER* 
+This repo is a copy of another [chess engine repo](https://github.com/corvuscorae/chess-123), made specifically for an assignment. Both repos are built on the engine made by [Professor Graeme Devine](https://github.com/gdevine-ucsc/chess-123).
+
+You may also notice that all of my commits are in my original repo. Unfortunately, I didn't realize I was working in the wrong repo and pushed everything there, to the wrong repo. I blame post-GDC, post-capstone, post-triple-vaccination brain.
+
+-- disclaimer over --
+
 2/13/2025
 Game loads from FEN string.
 
